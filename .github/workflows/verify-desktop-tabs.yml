@@ -1,0 +1,60 @@
+name: Check desktop tab changes
+on:
+  push:
+    branches: ['verify/chat-tabs-*']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: title-sync
+            ref: 98a83e246f0c292b3255a183cd2cafc85a417451
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version-file: .bun-version
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: 22
+      - run: bun install --frozen --ignore-scripts
+      - name: Lint
+        if: matrix.name == 'title-sync'
+        run: bun run lint
+      - name: Build test fixtures
+        if: "!cancelled()"
+        run: bun run --cwd apps/storybook generate
+      - name: Confirm the recovery test catches the previous behavior
+        run: |
+          file=apps/realtime/src/agent-session/AgentSessionLog/AgentSessionLog.ts
+          git show "HEAD^:$file" > "$file"
+          trap 'git restore -- "$file"' EXIT
+          if (cd apps/realtime && bun test AgentSessionLog.test.ts -t 'keeps the committed title') > "$RUNNER_TEMP/repro.txt" 2>&1; then
+            echo "Expected the old implementation to fail the regression test"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/repro.txt"
+          grep -q 'Initial' "$RUNNER_TEMP/repro.txt"
+          grep -q 'Updated' "$RUNNER_TEMP/repro.txt"
+      - name: Title regression tests
+        if: "!cancelled() && matrix.name == 'title-sync'"
+        run: |
+          (cd apps/desktop && bun test agentTabSync.test.ts sessionInfoPaneData.test.ts reconcileAgentTabs.test.ts focusAgentSession.test.ts sessionInfoFromState.test.ts)
+          (cd apps/realtime && bun test AgentSessionLog.test.ts)
+          (cd packages/chat && bun test agentSessionClient.test.ts)
+          (cd packages/agent-harness && bun test AcpEventMapper.test.ts)
+      - name: Typecheck
+        if: "!cancelled() && matrix.name == 'title-sync'"
+        run: bun run typecheck
+      - name: Unit tests
+        if: "!cancelled() && matrix.name == 'title-sync'"
+        run: bun run test
