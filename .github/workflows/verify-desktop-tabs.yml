@@ -1,0 +1,86 @@
+name: Check desktop tab changes
+on:
+  push:
+    branches: ['verify/chat-tabs-*']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: wider-tabs
+            ref: 8b531e7d905c57be8abfaaa4acadfba2e4257d3e
+          - name: title-sync
+            ref: 8907f74252b5143fad66705f2ef722da6b60b92a
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version-file: .bun-version
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: 22
+      - run: bun install --frozen --ignore-scripts
+      - name: Lint
+        if: matrix.name == 'title-sync'
+        run: bun run lint
+      - name: Build test fixtures
+        if: "!cancelled()"
+        run: bun run --cwd apps/storybook generate
+      - name: Title regression tests
+        if: "!cancelled() && matrix.name == 'title-sync'"
+        run: |
+          (cd apps/desktop && bun test agentTabSync.test.ts sessionInfoPaneData.test.ts reconcileAgentTabs.test.ts focusAgentSession.test.ts sessionInfoFromState.test.ts)
+          (cd apps/realtime && bun test AgentSessionLog.test.ts)
+          (cd packages/chat && bun test agentSessionClient.test.ts)
+          (cd packages/agent-harness && bun test AcpEventMapper.test.ts)
+      - name: Typecheck
+        if: "!cancelled() && matrix.name == 'title-sync'"
+        run: bun run typecheck
+      - name: Unit tests
+        if: "!cancelled() && matrix.name == 'title-sync'"
+        run: bun run test
+      - name: Render comparison stories with example sessions
+        if: "!cancelled()"
+        run: |
+          bar=packages/panes/src/react/components/Workspace/components/TabBar/TabBar.stories.tsx
+          if [ "${{ matrix.name }}" = wider-tabs ]; then
+            cat >> "$bar" <<'EOF'
+          const reviewTabs = ["Review API retries", "Review API timeouts", "Review API responses", "Review database jobs", "Review widget settings", "Review import logs", "Review empty states", "Review agent status", "Review email sync", "Review chat history"].map((titleOverride, i) => tab("conversation-"+i,[PANES.dev],{titleOverride}));
+          export const CompareCompact = {args:{tabs:reviewTabs, activeTabId:"conversation-0"},parameters:{tabBarWidth:830,paneAppearance:"cards"}};
+          export const CompareWide = {args:{tabs:reviewTabs, activeTabId:"conversation-0", wideTabs:true},parameters:{tabBarWidth:830,paneAppearance:"cards"}};
+          EOF
+          else
+            cat >> "$bar" <<'EOF'
+          import { reconcileAgentTabs } from "../../../../../../../../apps/desktop/src/renderer/routes/_authenticated/_dashboard/workspace/$workspaceId/hooks/useReconcileAgentTabs/utils/reconcileAgentTabs/reconcileAgentTabs";
+          const state = createWorkspaceStore().getState();
+          const snapshot = {version:state.version,tabs:state.tabs,activeTabId:state.activeTabId};
+          const input = {main:snapshot,linked:[],openedEmpty:true,presetFor:()=>"claude",hiding:{isChatClosedHere:()=>false,isChatTerminalHidden:()=>false,isTerminalHidden:()=>false,isChatReopenedHere:()=>false}};
+          const names=["Fix task dates","Test payment flow","Restore chat tabs"];
+          const chats=names.map((title,i)=>({sessionId:"s"+i,harness:"claude-acp",harnessSessionId:"native"+i,title,updatedAt:100,live:true,terminalId:"t"+i,closedAt:null,closedByUser:false}));
+          const initial=reconcileAgentTabs({...input,chats:chats.map(c=>({...c,title:"Claude"}))}).main;
+          const named=reconcileAgentTabs({...input,main:initial,chats}).main;
+          const sample=({tabs,activeTabId})=>({args:{tabs,activeTabId,registry:{"chat-v3":{getTitle:pane=>pane.data.chatTitle}}},parameters:{tabBarWidth:530,paneAppearance:"cards"}});
+          export const CompareInitial = sample(initial);
+          export const CompareNamed = sample(named);
+          EOF
+          fi
+          cd apps/storybook
+          bun x playwright install --with-deps chromium > /dev/null
+          sed -i '/name: "storybook",/a\            setupFiles: [path.join(configDir, "screenshots/setup.ts")],' vitest.config.ts
+          bun x vitest run --project=storybook --update TabBar.stories.tsx -t Compare
+          find __screenshots__ -name '*Compare*png' -print
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4
+        if: "!cancelled()"
+        with:
+          name: compare-${{ matrix.name }}
+          path: apps/storybook/__screenshots__/linux/**/Compare*png
+          if-no-files-found: error
+          retention-days: 3
